@@ -1,0 +1,10 @@
+hyperliquid-python-sdk
+pandas
+pandas-ta
+numpy
+websocket-client
+python-dotenv
+requests
+eth-account==0.11.3
+aiohttp
+loguru
