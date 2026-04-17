@@ -176,6 +176,17 @@ class MomentumFlipController:
         signal = self.strategy.evaluate(primary_df, filter_df, entry_df)
         self.agent_logger.log_signal(signal)
 
+        # Heartbeat: show current state every tick so terminal isn't silent
+        current_price = self.data_feed.get_latest_price()
+        logger.info(
+            f"[Tick #{self._loop_count}] "
+            f"BTC=${current_price:,.2f} | "
+            f"Signal={signal.direction.value} | "
+            f"RSI={signal.rsi_value:.1f} | "
+            f"MACD_H={signal.macd_histogram:.4f} | "
+            f"Confidence={signal.confidence}"
+        )
+
         # 3. Update risk manager with current position count
         open_count = self.execution.get_open_position_count()
         self.risk.set_open_positions(open_count)

@@ -24,6 +24,11 @@ from web3.types import TxParams
 from blockchain.config import BlockchainConfig
 from blockchain.logging_bc import get_logger
 
+# Import response models — callers get typed objects back
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from responses import TxResponse, TxReceipt, ResponseStatus
+
 
 class WalletError(Exception):
     """Raised on wallet initialization or signing failures."""
@@ -219,21 +224,29 @@ class Wallet:
             self._log.error("sign_transaction", e)
             raise
 
-    def send_transaction(self, tx: TxParams) -> str:
+    def send_transaction(self, tx: TxParams) -> TxResponse:
         """
         Sign and broadcast a transaction.
-        Returns the transaction hash as a hex string.
-        Respects DRY_RUN mode.
+
+        Returns:
+            TxResponse — contains tx_hash and status.
+            - status=PENDING  → tx is in the mempool, not yet mined.
+            - status=DRY_RUN  → DRY_RUN=true, nothing was broadcast.
+            - status=FAILED   → broadcast rejected by the node.
+
+        To get the mined receipt, pass the tx_hash to wait_for_receipt().
         """
         signed = self.sign_transaction(tx)
 
         if self.config.DRY_RUN:
             self._log.system("DRY_RUN_TX", {"tx": dict(tx)})
-            return "0x" + "0" * 64  # Fake hash
+            resp = TxResponse.dry_run(chain_id=self.config.CHAIN_ID)
+            self._log.system("TX_RESPONSE", {"status": resp.status, "hash": resp.tx_hash})
+            return resp
 
         try:
-            tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)
-            hex_hash = tx_hash.hex()
+            tx_hash_bytes = self._w3.eth.send_raw_transaction(signed.raw_transaction)
+            hex_hash = "0x" + tx_hash_bytes.hex() if isinstance(tx_hash_bytes, bytes) else tx_hash_bytes.hex()
             self._log.tx_sent(
                 tx_hash=hex_hash,
                 from_addr=tx.get("from", self.address),
@@ -242,33 +255,56 @@ class Wallet:
                 gas_limit=tx.get("gas", 0),
                 nonce=tx.get("nonce", 0),
             )
-            return hex_hash
+            resp = TxResponse.from_hash(hex_hash, chain_id=self.config.CHAIN_ID)
+            self._log.system("TX_RESPONSE", {"status": resp.status, "hash": resp.tx_hash})
+            return resp
+
         except Exception as e:
             self.reset_nonce()
             self._log.tx_failed(None, str(e))
-            raise
+            return TxResponse.failed(str(e))
 
-    def wait_for_receipt(self, tx_hash: str, timeout: int = 120) -> dict:
+    def wait_for_receipt(self, tx_response: Union[TxResponse, str], timeout: int = 120) -> TxReceipt:
         """
-        Wait for a transaction to be mined and return its receipt.
-        Logs confirmation or failure.
+        Wait for a transaction to be mined and return a TxReceipt.
+
+        Args:
+            tx_response: A TxResponse object OR a raw tx_hash string.
+            timeout:     Seconds to wait before raising TimeoutError.
+
+        Returns:
+            TxReceipt — contains block number, gas used, status, logs.
+            - status=SUCCESS  → mined and succeeded (on-chain status=1).
+            - status=REVERTED → mined but reverted (on-chain status=0).
+            - status=FAILED   → timeout or node error.
+
+        Example:
+            tx   = wallet.send_transaction(built_tx)
+            rcpt = wallet.wait_for_receipt(tx)
+            print(rcpt.summary())
+            print(rcpt.explorer_url("sepolia"))
         """
+        tx_hash = tx_response.tx_hash if isinstance(tx_response, TxResponse) else tx_response
+
         try:
-            receipt = self._w3.eth.wait_for_transaction_receipt(
+            raw_receipt = self._w3.eth.wait_for_transaction_receipt(
                 tx_hash, timeout=timeout
             )
+            receipt = TxReceipt.from_web3_receipt(dict(raw_receipt))
             self._log.tx_confirmed(
                 tx_hash=tx_hash,
-                block=receipt["blockNumber"],
-                gas_used=receipt["gasUsed"],
-                status=receipt["status"],
+                block=receipt.block_number,
+                gas_used=receipt.gas_used,
+                status=receipt.on_chain_status,
             )
-            if receipt["status"] == 0:
+            if receipt.on_chain_status == 0:
                 self._log.tx_failed(tx_hash, "Transaction reverted on-chain.")
-            return dict(receipt)
+            self._log.system("TX_RECEIPT", receipt.to_dict())
+            return receipt
+
         except Exception as e:
             self._log.tx_failed(tx_hash, str(e))
-            raise
+            return TxReceipt(status=ResponseStatus.FAILED, tx_hash=tx_hash, error=str(e))
 
     # ------------------------------------------------------------------
     # Message Signing (EIP-191 + EIP-712)

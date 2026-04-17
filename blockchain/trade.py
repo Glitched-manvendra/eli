@@ -26,6 +26,10 @@ from blockchain.wallet import Wallet
 from blockchain.contract import ContractManager, ERC20_ABI
 from blockchain.logging_bc import get_logger
 
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from responses import TxResponse, TxReceipt, X402Verify, X402Settle, ResponseStatus
+
 
 class TradeError(Exception):
     """Raised on trade execution failures."""
@@ -73,22 +77,23 @@ class TradeEngine:
         to: str,
         amount_eth: float,
         wait: bool = True,
-    ) -> Union[str, dict]:
+    ) -> Union[TxResponse, TxReceipt]:
         """
         Send native ETH to an address.
 
-        Args:
-            to:         Recipient address.
-            amount_eth: Amount in ETH (e.g. 0.01).
-            wait:       If True, block until mined and return receipt.
-
         Returns:
-            tx_hash (str) if wait=False, receipt (dict) if wait=True.
+            TxReceipt if wait=True  → mined confirmation with block, gas, status.
+            TxResponse if wait=False → pending tx hash in mempool.
+
+        Access the response:
+            receipt = engine.send_eth("0x...", 0.01)
+            print(receipt.summary())
+            print(receipt.explorer_url("sepolia"))
+            print(f"Gas cost: {receipt.gas_cost_eth():.8f} ETH")
         """
         to_checksum = Web3.to_checksum_address(to)
         value_wei = Web3.to_wei(amount_eth, "ether")
 
-        # Sanity: check sender has enough balance
         balance_eth = self.wallet.get_eth_balance()
         if balance_eth < amount_eth:
             raise TradeError(
@@ -97,11 +102,11 @@ class TradeEngine:
             )
 
         tx = self.wallet.build_transaction(to=to_checksum, value_wei=value_wei)
-        tx_hash = self.wallet.send_transaction(tx)
+        tx_resp = self.wallet.send_transaction(tx)
 
         if wait:
-            return self.wallet.wait_for_receipt(tx_hash)
-        return tx_hash
+            return self.wallet.wait_for_receipt(tx_resp)
+        return tx_resp
 
     # ------------------------------------------------------------------
     # ERC-20 Token Transfers
@@ -234,18 +239,23 @@ class TradeEngine:
     # x402 Payment Protocol (Elsa Facilitator)
     # ------------------------------------------------------------------
 
-    def x402_verify(self, payment_payload: dict, payment_requirements: dict) -> dict:
+    def x402_verify(self, payment_payload: dict, payment_requirements: dict) -> X402Verify:
         """
-        Verify a payment authorization via the x402 facilitator.
-
-        Calls POST /verify on https://facilitator.heyelsa.build
-
-        Args:
-            payment_payload:      The signed payment payload from the payer.
-            payment_requirements: The payment requirements from the payee/server.
+        Verify a payment authorization via the Elsa x402 facilitator.
+        POST https://facilitator.heyelsa.build/verify
 
         Returns:
-            Facilitator response dict with keys: scheme, network, isValid, payer.
+            X402Verify response object.
+            - result.is_valid → True if signature is valid.
+            - result.payer    → payer wallet address.
+            - result.summary() → human-readable one-liner.
+
+        Example:
+            result = engine.x402_verify(payload, requirements)
+            if result.is_valid:
+                print(f"Valid payment from {result.payer}")
+            else:
+                print(f"Invalid: {result.invalid_reason}")
         """
         url = f"{self.config.X402_FACILITATOR_URL}/verify"
         body = {
@@ -256,31 +266,37 @@ class TradeEngine:
         try:
             resp = self._session.post(url, json=body, timeout=10)
             resp.raise_for_status()
-            data = resp.json()
+            result = X402Verify.from_response(resp.json())
             self._log.x402_verify(
-                network=data.get("network", "unknown"),
-                is_valid=data.get("isValid", False),
-                payer=data.get("payer"),
-                reason=data.get("invalidReason"),
+                network=result.network,
+                is_valid=result.is_valid,
+                payer=result.payer,
+                reason=result.invalid_reason,
             )
-            return data
+            return result
         except requests.RequestException as e:
             self._log.error("x402_verify", e)
             raise X402Error(f"x402 verify failed: {e}") from e
 
-    def x402_settle(self, payment_payload: dict, payment_requirements: dict) -> dict:
+    def x402_settle(self, payment_payload: dict, payment_requirements: dict) -> X402Settle:
         """
-        Settle a verified payment authorization via the x402 facilitator.
-
-        Calls POST /settle on https://facilitator.heyelsa.build
-        The facilitator executes the on-chain USDC transfer.
-
-        Args:
-            payment_payload:      The signed payment payload.
-            payment_requirements: The payment requirements.
+        Settle a verified payment via the Elsa x402 facilitator.
+        POST https://facilitator.heyelsa.build/settle
 
         Returns:
-            Facilitator response dict with keys: scheme, network, success, transaction.
+            X402Settle response object.
+            - result.success     → True if settled on-chain.
+            - result.tx_hash     → on-chain transaction hash.
+            - result.explorer_url() → Base explorer link.
+            - result.summary()   → human-readable one-liner.
+
+        Example:
+            result = engine.x402_settle(payload, requirements)
+            if result.success:
+                print(f"Settled: {result.tx_hash}")
+                print(f"View: {result.explorer_url()}")
+            else:
+                print(f"Failed: {result.error_reason}")
         """
         url = f"{self.config.X402_FACILITATOR_URL}/settle"
         body = {
@@ -291,14 +307,14 @@ class TradeEngine:
         try:
             resp = self._session.post(url, json=body, timeout=30)
             resp.raise_for_status()
-            data = resp.json()
+            result = X402Settle.from_response(resp.json())
             self._log.x402_settle(
-                network=data.get("network", "unknown"),
-                success=data.get("success", False),
-                tx_hash=data.get("transaction"),
-                error=data.get("errorReason"),
+                network=result.network,
+                success=result.success,
+                tx_hash=result.tx_hash,
+                error=result.error_reason,
             )
-            return data
+            return result
         except requests.RequestException as e:
             self._log.error("x402_settle", e)
             raise X402Error(f"x402 settle failed: {e}") from e
@@ -400,14 +416,14 @@ class TradeEngine:
 
         # Step 1: Verify
         verify_result = self.x402_verify(payment_payload, payment_requirements)
-        if not verify_result.get("isValid"):
-            reason = verify_result.get("invalidReason", "unknown")
+        if not verify_result.is_valid:
+            reason = verify_result.invalid_reason or "unknown"
             raise X402Error(f"x402 payment verification failed: {reason}")
 
         # Step 2: Settle
         settle_result = self.x402_settle(payment_payload, payment_requirements)
-        if not settle_result.get("success"):
-            reason = settle_result.get("errorReason", "unknown")
+        if not settle_result.success:
+            reason = settle_result.error_reason or "unknown"
             raise X402Error(f"x402 payment settlement failed: {reason}")
 
         return settle_result

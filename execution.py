@@ -18,6 +18,10 @@ from typing import Optional
 
 from config import Config
 from strategy_flip import Direction
+from responses import (
+    FillResponse, CancelResponse, AccountState,
+    ResponseStatus, TradeResponse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +39,30 @@ except ImportError:
 
 @dataclass
 class OrderResult:
+    """
+    Legacy shim — kept for backward compatibility with controller.py.
+    New code should use FillResponse from responses.py directly.
+    """
     success: bool
     order_id: Optional[str]
     filled_price: Optional[float]
     filled_size: Optional[float]
     error: Optional[str] = None
     raw_response: Optional[dict] = None
+    fill: Optional[FillResponse] = None   # ← the typed response object
+
+    @classmethod
+    def from_fill(cls, fill: FillResponse) -> "OrderResult":
+        """Convert a FillResponse into an OrderResult."""
+        return cls(
+            success=fill.is_ok() or fill.status == ResponseStatus.DRY_RUN,
+            order_id=fill.order_id,
+            filled_price=fill.filled_price,
+            filled_size=fill.filled_size,
+            error=fill.error,
+            raw_response=fill.raw,
+            fill=fill,
+        )
 
 
 @dataclass
@@ -172,66 +194,57 @@ class ExecutionEngine:
             size_contracts: Number of contracts to trade.
 
         Returns:
-            OrderResult with fill details.
+            OrderResult wrapping a FillResponse.
+            Access the full typed response via result.fill
         """
         is_buy = direction == Direction.LONG
         action_str = "BUY" if is_buy else "SELL"
 
         if self.dry_run or not self._exchange:
-            # Use live price from data feed if available, else fall back to last REST candle close
             mock_price = 0.0
             if self._data_feed is not None:
                 mock_price = self._data_feed.get_latest_price() or 0.0
             if mock_price <= 0:
                 logger.warning("[Execution] [DRY RUN] Could not get live price — using 0.0 as fill price.")
-            logger.info(
-                f"[Execution] [DRY RUN] MARKET {action_str} {size_contracts:.6f} {self.config.SYMBOL} "
-                f"@ ~${mock_price:,.2f}"
+
+            fill = FillResponse.dry_run(
+                order_type="market_entry",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
+                mock_price=mock_price,
+                size=size_contracts,
             )
-            return OrderResult(
-                success=True,
-                order_id=f"dry-run-{int(time.time())}",
-                filled_price=mock_price,
-                filled_size=size_contracts,
-            )
+            logger.info(f"[Execution] {fill.summary()}")
+            return OrderResult.from_fill(fill)
 
         try:
             result = self._exchange.market_open(
                 self.config.SYMBOL,
                 is_buy,
                 size_contracts,
-                slippage=0.001,  # 0.1% max slippage
+                slippage=0.001,
             )
-            logger.info(f"[Execution] Market order response: {result}")
+            logger.debug(f"[Execution] Raw market order response: {result}")
 
-            if result.get("status") == "ok":
-                statuses = result.get("response", {}).get("data", {}).get("statuses", [{}])
-                fill = statuses[0] if statuses else {}
-                filled_price = float(fill.get("filled", {}).get("avgPx", 0))
-                filled_size = float(fill.get("filled", {}).get("totalSz", 0))
-                order_id = str(fill.get("resting", {}).get("oid", fill.get("filled", {}).get("oid", "")))
-
-                logger.info(
-                    f"[Execution] ✅ Market {action_str} filled: "
-                    f"{filled_size:.6f} @ ${filled_price:,.2f} | OID={order_id}"
-                )
-                return OrderResult(
-                    success=True,
-                    order_id=order_id,
-                    filled_price=filled_price,
-                    filled_size=filled_size,
-                    raw_response=result,
-                )
-            else:
-                error = str(result)
-                logger.error(f"[Execution] Market order failed: {error}")
-                return OrderResult(success=False, order_id=None, filled_price=None,
-                                   filled_size=None, error=error)
+            fill = FillResponse.from_hl_response(
+                raw=result,
+                order_type="market_entry",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
+            )
+            logger.info(f"[Execution] {fill.summary()}")
+            return OrderResult.from_fill(fill)
 
         except Exception as e:
             logger.error(f"[Execution] Market order exception: {e}")
-            return OrderResult(success=False, order_id=None, filled_price=None,
-                               filled_size=None, error=str(e))
+            fill = FillResponse(
+                status=ResponseStatus.FAILED,
+                order_type="market_entry",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
+                error=str(e),
+            )
+            return OrderResult.from_fill(fill)
 
     def place_stop_loss(
         self,
@@ -241,23 +254,21 @@ class ExecutionEngine:
     ) -> OrderResult:
         """
         Place a stop-loss order (reduce-only).
-        For a LONG position, SL is a SELL stop.
-        For a SHORT position, SL is a BUY stop.
+        Response is available via result.fill (FillResponse).
         """
-        is_buy = direction == Direction.SHORT  # close long = sell, close short = buy
+        is_buy = direction == Direction.SHORT
         action_str = "SL-SELL" if direction == Direction.LONG else "SL-BUY"
 
         if self.dry_run or not self._exchange:
-            logger.info(
-                f"[Execution] [DRY RUN] {action_str} stop @ ${stop_price:,.2f} "
-                f"size={size_contracts:.6f}"
+            fill = FillResponse.dry_run(
+                order_type="stop_loss",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
+                mock_price=stop_price,
+                size=size_contracts,
             )
-            return OrderResult(
-                success=True,
-                order_id=f"dry-sl-{int(time.time())}",
-                filled_price=None,
-                filled_size=size_contracts,
-            )
+            logger.info(f"[Execution] {fill.summary()}")
+            return OrderResult.from_fill(fill)
 
         try:
             order_type = {
@@ -268,25 +279,29 @@ class ExecutionEngine:
                 }
             }
             result = self._exchange.order(
-                self.config.SYMBOL,
-                is_buy,
-                size_contracts,
-                stop_price,
-                order_type,
-                reduce_only=True,
+                self.config.SYMBOL, is_buy, size_contracts,
+                stop_price, order_type, reduce_only=True,
             )
-            logger.info(f"[Execution] Stop-loss placed @ ${stop_price:,.2f}: {result}")
-            return OrderResult(
-                success=result.get("status") == "ok",
-                order_id=str(result),
-                filled_price=None,
-                filled_size=size_contracts,
-                raw_response=result,
+            logger.debug(f"[Execution] Raw SL response: {result}")
+            fill = FillResponse.from_hl_response(
+                raw=result,
+                order_type="stop_loss",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
             )
+            logger.info(f"[Execution] {fill.summary()}")
+            return OrderResult.from_fill(fill)
+
         except Exception as e:
             logger.error(f"[Execution] Stop-loss placement failed: {e}")
-            return OrderResult(success=False, order_id=None, filled_price=None,
-                               filled_size=None, error=str(e))
+            fill = FillResponse(
+                status=ResponseStatus.FAILED,
+                order_type="stop_loss",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
+                error=str(e),
+            )
+            return OrderResult.from_fill(fill)
 
     def place_take_profit(
         self,
@@ -296,21 +311,21 @@ class ExecutionEngine:
     ) -> OrderResult:
         """
         Place a take-profit limit order (reduce-only).
+        Response is available via result.fill (FillResponse).
         """
-        is_buy = direction == Direction.SHORT  # close long = sell, close short = buy
+        is_buy = direction == Direction.SHORT
         action_str = "TP-SELL" if direction == Direction.LONG else "TP-BUY"
 
         if self.dry_run or not self._exchange:
-            logger.info(
-                f"[Execution] [DRY RUN] {action_str} limit @ ${tp_price:,.2f} "
-                f"size={size_contracts:.6f}"
+            fill = FillResponse.dry_run(
+                order_type="take_profit",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
+                mock_price=tp_price,
+                size=size_contracts,
             )
-            return OrderResult(
-                success=True,
-                order_id=f"dry-tp-{int(time.time())}",
-                filled_price=None,
-                filled_size=size_contracts,
-            )
+            logger.info(f"[Execution] {fill.summary()}")
+            return OrderResult.from_fill(fill)
 
         try:
             order_type = {
@@ -321,25 +336,29 @@ class ExecutionEngine:
                 }
             }
             result = self._exchange.order(
-                self.config.SYMBOL,
-                is_buy,
-                size_contracts,
-                tp_price,
-                order_type,
-                reduce_only=True,
+                self.config.SYMBOL, is_buy, size_contracts,
+                tp_price, order_type, reduce_only=True,
             )
-            logger.info(f"[Execution] Take-profit placed @ ${tp_price:,.2f}: {result}")
-            return OrderResult(
-                success=result.get("status") == "ok",
-                order_id=str(result),
-                filled_price=None,
-                filled_size=size_contracts,
-                raw_response=result,
+            logger.debug(f"[Execution] Raw TP response: {result}")
+            fill = FillResponse.from_hl_response(
+                raw=result,
+                order_type="take_profit",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
             )
+            logger.info(f"[Execution] {fill.summary()}")
+            return OrderResult.from_fill(fill)
+
         except Exception as e:
             logger.error(f"[Execution] Take-profit placement failed: {e}")
-            return OrderResult(success=False, order_id=None, filled_price=None,
-                               filled_size=None, error=str(e))
+            fill = FillResponse(
+                status=ResponseStatus.FAILED,
+                order_type="take_profit",
+                direction=direction.value,
+                symbol=self.config.SYMBOL,
+                error=str(e),
+            )
+            return OrderResult.from_fill(fill)
 
     def cancel_all_orders(self) -> bool:
         """Cancel all open orders for the trading symbol."""
